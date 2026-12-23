@@ -109,8 +109,8 @@ async fn get_chat_ids() -> Vec<String> {
 
 /// Renders a request failure without including the URL.
 ///
-/// `reqwest::Error`'s `Display` appends `" for url ({url})"` — see
-/// `reqwest-0.11.27/src/error.rs:205` — and both Telegram URLs are
+/// `reqwest::Error`'s `Display` appends `" for url ({url})"` — see reqwest's
+/// error display implementation — and both Telegram URLs are
 /// `https://api.telegram.org/bot<api_key>/...`. So formatting one of these
 /// errors into a log line writes the bot token to the log. Every Telegram error
 /// path has to come through here rather than interpolating the error.
