@@ -1,6 +1,9 @@
 //! CoinGecko API integration for cryptocurrency prices.
+use crate::cache::PRICE_CACHE;
 use crate::logger;
+use once_cell::sync::Lazy;
 use std::future::Future;
+use tokio::sync::Mutex;
 
 /// Price data for a cryptocurrency from CoinGecko.
 use crate::http::{json_response, shared_client};
@@ -25,28 +28,50 @@ fn validate_ticker(
     Some(data)
 }
 
-/// Fetches a fresh price on every call; there is no cross-cycle price cache.
+static FETCH_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+/// Starts a fresh polling cycle, preventing stale cross-cycle prices.
+pub async fn begin_cycle() {
+    let _guard = FETCH_LOCK.lock().await;
+    PRICE_CACHE.clear();
+}
+
+/// Fetches a price, coalescing duplicate calls within the current cycle.
 async fn get_ticker_with<F, Fut>(id: &str, fetch: F) -> Option<std::collections::HashMap<String, CoinPrice>>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<std::collections::HashMap<String, CoinPrice>, reqwest::Error>>,
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<std::collections::HashMap<String, CoinPrice>, reqwest::Error>> + Send,
 {
-    match fetch().await {
+    let _guard = FETCH_LOCK.lock().await;
+    if let Some(cached) = PRICE_CACHE.get(id) {
+        if let Ok(data) = serde_json::from_str::<std::collections::HashMap<String, CoinPrice>>(&cached) {
+            if let Some(data) = validate_ticker(id, data) {
+                return Some(data);
+            }
+        }
+    }
+
+    let data = match fetch().await {
         Ok(data) => {
             let Some(data) = validate_ticker(id, data) else {
                 logger::error(format!("Ignoring invalid CoinGecko payload for {}", id).as_str());
                 return None;
             };
-            if let Some(price) = data.get(id).and_then(|price| price.usd) {
-                logger::debug(format!("Got ticker {} from CoinGecko ${}", id, price).as_str());
-            }
-            Some(data)
+            data
         }
         Err(e) => {
             logger::error(format!("Failed to get ticker {} from CoinGecko: {}", id, e).as_str());
-            None
+            return None;
         }
+    };
+
+    if let Ok(cached_value) = serde_json::to_string(&data) {
+        PRICE_CACHE.set(id, cached_value);
     }
+    if let Some(price) = data.get(id).and_then(|price| price.usd) {
+        logger::debug(format!("Got ticker {} from CoinGecko ${}", id, price).as_str());
+    }
+    Some(data)
 }
 
 /// Fetches the current price of a cryptocurrency from CoinGecko.
@@ -76,7 +101,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ticker_fetches_are_not_reused_between_cycles() {
+    async fn ticker_fetches_are_coalesced_within_a_cycle_and_refreshed_next_cycle() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -100,10 +125,16 @@ mod tests {
             }
         };
 
+        begin_cycle().await;
         let first = get_ticker_with("bitcoin", &fetch).await.unwrap();
-        let second = get_ticker_with("bitcoin", &fetch).await.unwrap();
+        let cached = get_ticker_with("bitcoin", &fetch).await.unwrap();
         assert_eq!(first.get("bitcoin").unwrap().usd, Some(1.0));
-        assert_eq!(second.get("bitcoin").unwrap().usd, Some(2.0));
+        assert_eq!(cached.get("bitcoin").unwrap().usd, Some(1.0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        begin_cycle().await;
+        let fresh = get_ticker_with("bitcoin", &fetch).await.unwrap();
+        assert_eq!(fresh.get("bitcoin").unwrap().usd, Some(2.0));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

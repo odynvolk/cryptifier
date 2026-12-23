@@ -47,10 +47,17 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
         let mut cache = self.cache.write().unwrap();
         cache.insert(key.to_string(), CacheEntry { value, expires_at });
     }
+
+    pub fn clear(&self) {
+        self.cache.write().unwrap().clear();
+    }
 }
 
 /// Short-term cache for Telegram's chat discovery (10-minute TTL).
 pub static SHORT_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(600));
+
+/// Same-cycle CoinGecko responses; cleared before each polling cycle.
+pub static PRICE_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(60));
 
 /// Long-term cache with 12-hour TTL.
 pub static LONG_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(43200));

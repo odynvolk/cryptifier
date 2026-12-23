@@ -129,3 +129,14 @@ fn invalid_price_does_not_replace_the_last_valid_baseline() {
     assert_eq!(result, PriceChange::Down);
     assert!((percent_change + 10.0).abs() < f64::EPSILON);
 }
+
+#[test]
+fn unconfirmed_alert_survives_a_subthreshold_observation() {
+    let ticker = "test_pending_survives_subthreshold";
+    assert_eq!(get_price_change(ticker, 100.0, 5.0).0, PriceChange::NoChange);
+    assert_eq!(get_price_change(ticker, 120.0, 5.0).0, PriceChange::Up);
+    assert_eq!(get_price_change(ticker, 103.0, 5.0).0, PriceChange::NoChange);
+
+    confirm_price_change(ticker, 120.0);
+    assert_eq!(get_price_change(ticker, 120.0, 5.0).0, PriceChange::NoChange);
+}

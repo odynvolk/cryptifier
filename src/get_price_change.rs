@@ -79,7 +79,9 @@ pub fn get_price_change(ticker: &str, price: f64, percentage_threshold: f64) -> 
         ticker.to_string(),
         PriceState {
             baseline: last_price,
-            pending: None,
+            // An unconfirmed alert must survive ordinary observations so a
+            // failed delivery can still be retried.
+            pending: state.pending,
         },
     );
     (PriceChange::NoChange, percent_change)

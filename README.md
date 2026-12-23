@@ -17,8 +17,9 @@ measured change, not the threshold.
   the Fear & Greed index, and the CBBI (ColinTalksCrypto) index.
 - All currencies are checked **concurrently** (`tokio::task::JoinSet`), and every
   HTTP call shares **one `reqwest::Client`** connection pool (`src/http.rs`).
-- CoinGecko prices are fetched fresh each cycle; there is no stale cross-cycle
-  price cache. Telegram retries only recipients whose previous delivery failed.
+- CoinGecko calls are coalesced within a cycle and refreshed at the next cycle;
+  no stale cross-cycle prices are served. Telegram retries only recipients whose
+  previous delivery failed.
 
 ## Architecture
 

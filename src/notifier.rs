@@ -73,7 +73,9 @@ async fn notify(ticker: &str, percentage_threshold: f64) -> Result<(), String> {
     logger::debug(&format!("price_change for {}: {:?}", ticker, price_change));
 
     if price_change != PriceChange::NoChange {
-        if ticker == "bitcoin" {
+        // Build one alert per observation so delivery tracking and baseline
+        // confirmation have a single, atomic message identity.
+        let text = if suppress_generic_alert(ticker) {
             let (cbbi, fgi, bitdis) = tokio::join!(
                 cbbi::get_cbbi(),
                 alternative_me::get_fear_greed_index(),
@@ -85,7 +87,7 @@ async fn notify(ticker: &str, percentage_threshold: f64) -> Result<(), String> {
                 format!("{}%", cbbi)
             };
 
-            let text = format!(
+            format!(
                 "🟠 <b>Bitcoin</b> is {} {:.2}%! ${}\n📈 24h vol: {}\n🔗 Reachable nodes: {}\n😈 F&GI: {}\n📊 CBBI: {}",
                 price_change_as_text(&price_change),
                 percent_change.abs(),
@@ -94,18 +96,15 @@ async fn notify(ticker: &str, percentage_threshold: f64) -> Result<(), String> {
                 bitdis,
                 fgi,
                 cbbi,
-            );
-            if !telegram::notify(ticker, &text).await {
-                return Err(format!("Telegram delivery failed for {}", ticker));
-            }
-        }
-
-        if !suppress_generic_alert(ticker) {
+            )
+        } else {
             let upper_case_ticker = to_upper_case(ticker);
-            let text = format_price_notification(&upper_case_ticker, &price_change, percent_change, price);
-            if !telegram::notify(ticker, &text).await {
-                return Err(format!("Telegram delivery failed for {}", ticker));
-            }
+            format_price_notification(&upper_case_ticker, &price_change, percent_change, price)
+        };
+
+        let alert_id = format!("{ticker}:{}:{}", price.to_bits(), percent_change.to_bits());
+        if !telegram::notify_with_id(ticker, &text, &alert_id).await {
+            return Err(format!("Telegram delivery failed for {}", ticker));
         }
 
         confirm_price_change(ticker, price);
@@ -116,6 +115,7 @@ async fn notify(ticker: &str, percentage_threshold: f64) -> Result<(), String> {
 
 /// Runs a single iteration of price checking for all configured currencies.
 async fn run_once() {
+    coin_gecko::begin_cycle().await;
     let currencies = get_currencies();
     let mut set = tokio::task::JoinSet::new();
 
