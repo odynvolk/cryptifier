@@ -10,7 +10,8 @@ measured change, not the threshold.
   `APP__NOTIFIER_SLEEP` seconds (default 300) before the next check.
 - Computes the percentage move from the last delivered baseline via `get_price_change`.
   A significant move is committed as the new baseline only after Telegram
-  confirms delivery; a failed send leaves the prior baseline so the alert is retried.
+  confirms delivery. A failed send leaves the prior baseline; only the latest
+  unconfirmed observation is retried if it is seen again.
 - When the move exceeds a coin's `percentage_threshold`, it builds a message
   like `💰 <b>Bitcoin</b> is up 5.40%! $71000` and sends it to Telegram.
 - For `bitcoin`, the message also includes 24h volume, reachable Bitcoin nodes,

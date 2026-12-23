@@ -28,11 +28,11 @@ fn validate_ticker(
     Some(data)
 }
 
-static FETCH_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static FETCH_LOCKS: Lazy<Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// Starts a fresh polling cycle, preventing stale cross-cycle prices.
 pub async fn begin_cycle() {
-    let _guard = FETCH_LOCK.lock().await;
     PRICE_CACHE.clear();
 }
 
@@ -42,7 +42,14 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<std::collections::HashMap<String, CoinPrice>, reqwest::Error>> + Send,
 {
-    let _guard = FETCH_LOCK.lock().await;
+    let lock = {
+        let mut locks = FETCH_LOCKS.lock().await;
+        locks
+            .entry(id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = lock.lock().await;
     if let Some(cached) = PRICE_CACHE.get(id) {
         if let Ok(data) = serde_json::from_str::<std::collections::HashMap<String, CoinPrice>>(&cached) {
             if let Some(data) = validate_ticker(id, data) {

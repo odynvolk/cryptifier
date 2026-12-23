@@ -19,7 +19,9 @@ static LAST_FLOOR_PRICES: Lazy<Mutex<HashMap<String, PriceState>>> = Lazy::new(|
 /// The first observation establishes a baseline. A significant move is returned
 /// without advancing that baseline; call [`confirm_price_change`] after delivery
 /// succeeds. Smaller moves leave the baseline untouched, preserving the
-/// cumulative change since the last alert. Invalid prices are ignored.
+/// cumulative change since the last alert. A newer significant observation
+/// supersedes an unconfirmed one; only the latest pending observation is retried.
+/// Invalid prices are ignored.
 pub fn get_price_change(ticker: &str, price: f64, percentage_threshold: f64) -> (PriceChange, f64) {
     if !price.is_finite() || price <= 0.0 {
         logger::error(&format!("Ignoring invalid price for {ticker}: {price}"));

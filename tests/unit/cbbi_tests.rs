@@ -82,3 +82,19 @@ fn test_calculate_average_with_no_values() {
     let result = calculate_average(&data);
     assert_eq!(result, None);
 }
+
+#[test]
+fn test_calculate_average_uses_latest_timestamp() {
+    let data: serde_json::Value = serde_json::json!({
+        "PiCycle": {"9": 0.9, "10": 0.1, "2": 0.5}
+    });
+    assert_eq!(calculate_average(&data), Some(10));
+}
+
+#[test]
+fn test_calculate_average_rejects_scaled_overflow() {
+    let data: serde_json::Value = serde_json::json!({
+        "PiCycle": {"1": 1e308}
+    });
+    assert_eq!(calculate_average(&data), None);
+}

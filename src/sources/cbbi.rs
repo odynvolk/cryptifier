@@ -30,11 +30,17 @@ pub fn calculate_average(data: &serde_json::Value) -> Option<i64> {
     let mut count = 0;
     for metric in METRICS.iter() {
         if let Some(serde_json::Value::Object(metric_obj)) = data.get(metric) {
-            if let Some(val) = metric_obj.values().next_back().and_then(|value| value.as_f64()) {
-                if val.is_finite() {
-                    result += val;
-                    count += 1;
-                }
+            let latest = metric_obj
+                .iter()
+                .filter_map(|(timestamp, value)| {
+                    let timestamp = timestamp.parse::<u64>().ok()?;
+                    let value = value.as_f64().filter(|value| value.is_finite())?;
+                    Some((timestamp, value))
+                })
+                .max_by_key(|(timestamp, _)| *timestamp);
+            if let Some((_, value)) = latest {
+                result += value;
+                count += 1;
             }
         }
     }
@@ -43,10 +49,11 @@ pub fn calculate_average(data: &serde_json::Value) -> Option<i64> {
         return None;
     }
     let average = result / count as f64;
-    if !average.is_finite() || average < 0.0 {
+    let scaled = average * 100.0;
+    if !scaled.is_finite() || scaled < 0.0 {
         return None;
     }
-    Some((average * 100.0) as i64)
+    Some(scaled as i64)
 }
 
 /// Fetches the current Bitcoin Bull/Bear Index (CBBI) from ColinTalksCrypto.
