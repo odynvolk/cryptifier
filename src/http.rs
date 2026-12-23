@@ -1,4 +1,5 @@
 use once_cell::sync::Lazy;
+use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 /// Backstop timeout for call sites that set no per-request `.timeout()` of their
@@ -32,4 +33,11 @@ static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
 /// Returns a reference to the shared reqwest client.
 pub fn shared_client() -> &'static reqwest::Client {
     Lazy::force(&CLIENT)
+}
+
+/// Sends a request, rejects HTTP error statuses, then deserializes its body.
+///
+/// An error page must never be parsed as a valid source payload.
+pub async fn json_response<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, reqwest::Error> {
+    request.send().await?.error_for_status()?.json().await
 }

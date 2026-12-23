@@ -8,7 +8,9 @@ measured change, not the threshold.
 
 - Checks configured currencies (default: `bitcoin`, `ethereum`), then sleeps
   `APP__NOTIFIER_SLEEP` seconds (default 300) before the next check.
-- Computes the real percentage move between checks via `get_price_change`.
+- Computes the percentage move from the last delivered baseline via `get_price_change`.
+  A significant move is committed as the new baseline only after Telegram
+  confirms delivery; a failed send leaves the prior baseline so the alert is retried.
 - When the move exceeds a coin's `percentage_threshold`, it builds a message
   like `💰 <b>Bitcoin</b> is up 5.40%! $71000` and sends it to Telegram.
 - For `bitcoin`, the message also includes 24h volume, reachable Bitcoin nodes,
@@ -21,10 +23,10 @@ measured change, not the threshold.
 | Module | Purpose |
 |---|---|
 | `src/notifier.rs` | Orchestration loop: price checks + Telegram notifications |
-| `src/get_price_change.rs` | Tracks last-seen prices, returns `(PriceChange, actual %)` |
+| `src/get_price_change.rs` | Tracks delivered baselines and unconfirmed observations; returns `(PriceChange, actual %)` |
 | `src/config.rs` | Reads env config, defaults to bitcoin/ethereum at 2.0% |
 | `src/cache.rs` | Generic `Cache<T>` with TTL |
-| `src/cached_api.rs` | Wraps sources with short (10 min) / long (12 h) caches |
+| `src/cached_api.rs` | Wraps sources with short (10 min) / long (12 h) caches; CoinGecko uses the polling-cadence cache |
 | `src/http.rs` | Single shared `reqwest::Client` for all API calls |
 | `src/shutdown.rs` | `Shutdown` flag + `sleep_or_shutdown` — stops the loop between cycles |
 | `src/sources/` | CoinGecko, bitdis.org, alternative.me (F&G), colintalkscrypto (CBBI) |
@@ -37,7 +39,7 @@ measured change, not the threshold.
 | `APP__CURRENCIES` | `[{"ticker":"bitcoin","percentage_threshold":2.0},{"ticker":"ethereum","percentage_threshold":2.0}]` | JSON list of coins + move threshold (%) |
 | `APP__NOTIFIER_SLEEP` | `300` | Seconds to sleep once a check has finished. Anything outside `1` to `86400` inclusive (a day), or unparseable, falls back to `300` |
 | `APP__TELEGRAM_API_KEY` | — | Telegram bot token |
-| `APP__TELEGRAM_CHAT_IDS` | — | Chat IDs to notify, comma-separated. At most 30 are attempted per alert; any surplus is reported as an error rather than sent |
+| `APP__TELEGRAM_CHAT_IDS` | — | Chat IDs to notify, comma-separated. Every recipient is attempted; sends are rate-limited rather than truncated |
 | `APP__TELEGRAM_GET_UPDATES` | `false` | Also discover chat IDs from Telegram `getUpdates` (cached 10 min) |
 | `APP__QUIET_MODE_ENABLED` | `false` | Suppress alerts during a window |
 | `APP__QUIET_MODE_START_HOUR` / `END_HOUR` | `0` / `6` | Quiet window (24h hours); equal hours means all day |
@@ -94,13 +96,15 @@ Send `SIGTERM` (`docker stop`) or `SIGINT` (Ctrl+C). The cycle in flight is
 allowed to finish — the loop only stops **between** cycles, so no price check or
 Telegram send is cancelled half-way — and the process then exits `0`.
 
-Draining takes real time. A worst-case cycle burns ~25 s of HTTP timeouts:
+Draining takes real time. A cycle can burn ~25 s of HTTP timeouts:
 CoinGecko 5 s, the bitcoin sources' `join!` 10 s, Telegram's `getUpdates` 5 s (only
-on a cache older than 10 min), then 5 s for the messages — sent concurrently, and
-bounded to 30 per alert, so the count of chat IDs cannot add to it. `docker-compose.yml` therefore sets
-`stop_grace_period: 45s`; without it Docker kills the container at its 10 s
-default and the exit code is `137`. Compose only — a container started with a
-plain `docker run` needs `docker stop -t 45 <name>` instead.
+on a cache older than 10 min), then message attempts. Sends are rate-limited and
+retried, so a large recipient list or a long `Retry-After` can extend the drain
+beyond that estimate. `docker-compose.yml` sets `stop_grace_period: 45s`; without
+it Docker kills the container at its 10 s default and the exit code is `137`.
+Compose only — a container started with a plain `docker run` needs
+`docker stop -t 45 <name>` instead. Large recipient lists may require a longer
+grace period.
 
 Re-check that budget if any per-request timeout changes; it is derived, not
 measured.

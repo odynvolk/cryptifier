@@ -21,12 +21,12 @@ fn telegram_select_recipients_keeps_exactly_the_limit() {
 }
 
 #[test]
-fn telegram_select_recipients_truncates_and_reports_the_surplus() {
+fn telegram_select_recipients_passes_every_recipient_through() {
     let (chosen, skipped) = select_recipients(ids(MAX_CONCURRENT_SENDS + 5));
-    assert_eq!(chosen.len(), MAX_CONCURRENT_SENDS);
-    // Reported rather than dropped quietly: the surplus is undelivered alerts.
-    assert_eq!(skipped, 5);
+    assert_eq!(chosen.len(), MAX_CONCURRENT_SENDS + 5);
+    assert_eq!(skipped, 0);
     assert_eq!(chosen.first().map(String::as_str), Some("0"));
+    assert_eq!(chosen.last().map(String::as_str), Some("34"));
 }
 
 #[test]

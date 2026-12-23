@@ -1,5 +1,5 @@
 use cryptifier::common::PriceChange;
-use cryptifier::get_price_change::get_price_change;
+use cryptifier::get_price_change::{confirm_price_change, get_price_change};
 
 #[test]
 fn test_price_change_up_above_threshold() {
@@ -80,4 +80,52 @@ fn test_price_change_zero_threshold() {
     let (result, _) = get_price_change("test_zero", new_price, threshold);
     // Should trigger Up since 0.01% > 0%
     assert_eq!(result, PriceChange::Up);
+}
+
+#[test]
+fn significant_price_change_is_retried_before_confirmation() {
+    let ticker = "test_deferred_price_change";
+    let _ = get_price_change(ticker, 100.0, 5.0);
+
+    let (first_result, _) = get_price_change(ticker, 120.0, 5.0);
+    assert_eq!(first_result, PriceChange::Up);
+
+    // Without a confirmation, the same observation must still be an alert.
+    let (retry_result, _) = get_price_change(ticker, 120.0, 5.0);
+    assert_eq!(retry_result, PriceChange::Up);
+}
+
+#[test]
+fn confirmed_price_change_commits_the_new_baseline() {
+    let ticker = "test_confirmed_price_change";
+    let _ = get_price_change(ticker, 100.0, 5.0);
+    assert_eq!(get_price_change(ticker, 120.0, 5.0).0, PriceChange::Up);
+
+    confirm_price_change(ticker, 120.0);
+
+    assert_eq!(get_price_change(ticker, 120.0, 5.0).0, PriceChange::NoChange);
+}
+
+#[test]
+fn no_change_observations_keep_the_cumulative_baseline() {
+    let ticker = "test_cumulative_price_change";
+    let _ = get_price_change(ticker, 100.0, 5.0);
+    assert_eq!(get_price_change(ticker, 103.0, 5.0).0, PriceChange::NoChange);
+
+    // The move is measured from 100, not from the unconfirmed 103 observation.
+    assert_eq!(get_price_change(ticker, 106.0, 5.0).0, PriceChange::Up);
+}
+
+#[test]
+fn invalid_price_does_not_replace_the_last_valid_baseline() {
+    let ticker = "test_invalid_price_baseline";
+    let _ = get_price_change(ticker, 100.0, 5.0);
+
+    let (invalid_result, invalid_change) = get_price_change(ticker, 0.0, 5.0);
+    assert_eq!(invalid_result, PriceChange::NoChange);
+    assert_eq!(invalid_change, 0.0);
+
+    let (result, percent_change) = get_price_change(ticker, 90.0, 5.0);
+    assert_eq!(result, PriceChange::Down);
+    assert!((percent_change + 10.0).abs() < f64::EPSILON);
 }

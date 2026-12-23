@@ -27,6 +27,12 @@ async fn test_parse_response_with_null_total() {
 }
 
 #[test]
+fn test_parse_response_rejects_negative_node_count() {
+    let data: serde_json::Value = serde_json::json!({"stats": {"total": -1}});
+    assert!(parse_response(data).is_none());
+}
+
+#[test]
 fn test_format_result() {
     let data = BitdisData { total_nodes: 27022 };
     let result = format_result(data);
