@@ -1,7 +1,7 @@
 //! Main notification orchestration and price monitoring loop.
 use crate::common::PriceChange;
 use crate::config::{get_currencies, get_notifier_sleep, is_quiet_hours, is_quiet_mode_enabled};
-use crate::get_price_change::get_price_change;
+use crate::get_price_change::{confirm_price_change, get_price_change};
 use crate::logger;
 use crate::notifiers::telegram;
 use crate::shutdown::{sleep_or_shutdown, Shutdown};
@@ -46,70 +46,94 @@ pub fn format_price_notification(ticker: &str, change: &PriceChange, percent_cha
     )
 }
 
-async fn notify(ticker: &str, percentage_threshold: f64) {
-    // Check if we're in quiet mode
+async fn notify(ticker: &str, percentage_threshold: f64) -> Result<(), String> {
     if is_quiet_mode_enabled() && is_quiet_hours() {
         logger::debug(&format!("Quiet mode: skipping notification for {}", ticker));
-        return;
+        return Ok(());
     }
 
-    let data = coin_gecko::get_ticker(ticker).await;
+    let Some(data) = coin_gecko::get_ticker(ticker).await else {
+        logger::error(&format!("No valid CoinGecko price data for {}", ticker));
+        return Ok(());
+    };
+    let Some(crypto_currency) = data.get(ticker) else {
+        logger::error(&format!("CoinGecko response did not contain {}", ticker));
+        return Ok(());
+    };
+    let Some(price) = crypto_currency.usd.filter(|price| price.is_finite() && *price > 0.0) else {
+        logger::error(&format!("Ignoring missing or invalid price for {}", ticker));
+        return Ok(());
+    };
+    let vol_24h = crypto_currency
+        .usd_24h_vol
+        .filter(|volume| volume.is_finite() && *volume >= 0.0)
+        .map(|volume| format!("${:.2}B", volume / 1_000_000_000.0))
+        .unwrap_or_else(|| "N/A".to_string());
+    let (price_change, percent_change) = get_price_change(ticker, price, percentage_threshold);
+    logger::debug(&format!("price_change for {}: {:?}", ticker, price_change));
 
-    if let Some(data) = data {
-        if let Some(crypto_currency) = data.get(ticker) {
-            let price = crypto_currency.usd.unwrap_or(0.0);
-            let vol_24h = crypto_currency.usd_24h_vol.unwrap_or(0.0) / 1_000_000_000.0;
-            let (price_change, percent_change) = get_price_change(ticker, price, percentage_threshold);
-            logger::debug(&format!("price_change for {}: {:?}", ticker, price_change));
+    if price_change != PriceChange::NoChange {
+        // Build one alert per observation so delivery tracking and baseline
+        // confirmation have a single, atomic message identity.
+        let text = if suppress_generic_alert(ticker) {
+            let (cbbi, fgi, bitdis) = tokio::join!(
+                cbbi::get_cbbi(),
+                alternative_me::get_fear_greed_index(),
+                bitdis::get_bitdis()
+            );
+            let cbbi = if cbbi == "N/A" {
+                cbbi
+            } else {
+                format!("{}%", cbbi)
+            };
 
-            if price_change != PriceChange::NoChange {
-                let display_price = price;
-                if ticker == "bitcoin" {
-                    let (cbbi, fgi, bitdis) = tokio::join!(
-                        cbbi::get_cbbi(),
-                        alternative_me::get_fear_greed_index(),
-                        bitdis::get_bitdis()
-                    );
+            format!(
+                "🟠 <b>Bitcoin</b> is {} {:.2}%! ${}\n📈 24h vol: {}\n🔗 Reachable nodes: {}\n😈 F&GI: {}\n📊 CBBI: {}",
+                price_change_as_text(&price_change),
+                percent_change.abs(),
+                price,
+                vol_24h,
+                bitdis,
+                fgi,
+                cbbi,
+            )
+        } else {
+            let upper_case_ticker = to_upper_case(ticker);
+            format_price_notification(&upper_case_ticker, &price_change, percent_change, price)
+        };
 
-                    let text = format!(
-                        "🟠 <b>Bitcoin</b> is {} {:.2}%! ${}\n📈 24h vol: ${:.2}B\n🔗 Reachable nodes: {}\n😈 F&GI: {}\n📊 CBBI: {}%",
-                        price_change_as_text(&price_change),
-                        percent_change.abs(),
-                        display_price,
-                        vol_24h,
-                        bitdis,
-                        fgi,
-                        cbbi,
-                    );
-                    telegram::notify(ticker, &text).await;
-                }
-
-                if !suppress_generic_alert(ticker) {
-                    let upper_case_ticker = to_upper_case(ticker);
-                    let text =
-                        format_price_notification(&upper_case_ticker, &price_change, percent_change, display_price);
-                    telegram::notify(ticker, &text).await;
-                }
-            }
+        let alert_id = format!("{ticker}:{}:{}", price.to_bits(), percent_change.to_bits());
+        if !telegram::notify_with_id(ticker, &text, &alert_id).await {
+            return Err(format!("Telegram delivery failed for {}", ticker));
         }
+
+        confirm_price_change(ticker, price);
     }
+
+    Ok(())
 }
 
 /// Runs a single iteration of price checking for all configured currencies.
 async fn run_once() {
+    coin_gecko::begin_cycle().await;
     let currencies = get_currencies();
     let mut set = tokio::task::JoinSet::new();
 
     for currency in currencies.iter() {
         let ticker = currency.ticker.clone();
         let percentage_threshold = currency.percentage_threshold;
-        set.spawn(async move {
-            notify(&ticker, percentage_threshold).await;
-        });
+        set.spawn(async move { notify(&ticker, percentage_threshold).await });
     }
 
-    set.join_all().await;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => logger::error(&format!("Notification failed: {error}")),
+            Err(error) => logger::error(&format!("Notification task failed: {error}")),
+        }
+    }
 }
+
 /// Main entry point for the notification service.
 ///
 /// Runs until `shutdown` is requested, and only ever stops between iterations so

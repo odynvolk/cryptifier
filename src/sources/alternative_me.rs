@@ -3,7 +3,7 @@ use crate::cache::LONG_CACHE;
 use crate::cached_api::{get_or_fetch_cached, LogMessages};
 
 /// Struct to hold parsed Fear & Greed Index data
-use crate::http::shared_client;
+use crate::http::{json_response, shared_client};
 #[derive(Debug, Clone)]
 pub struct FearGreedData {
     pub value_classification: String,
@@ -31,15 +31,14 @@ pub async fn get_fear_greed_index() -> String {
 pub async fn fetch_fear_greed() -> Result<serde_json::Value, reqwest::Error> {
     let client = shared_client();
 
-    let resp = client
-        .get("https://api.alternative.me/fng/?limit=1&format=json")
-        .header("User-Agent", "Cryptifier/1.0")
-        .header("content-type", "application/json")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await?;
-
-    resp.json().await
+    json_response(
+        client
+            .get("https://api.alternative.me/fng/?limit=1&format=json")
+            .header("User-Agent", "Cryptifier/1.0")
+            .header("content-type", "application/json")
+            .timeout(std::time::Duration::from_secs(10)),
+    )
+    .await
 }
 
 /// Parses the raw JSON response into structured Fear & Greed data.
@@ -47,20 +46,20 @@ pub fn parse_response(data: serde_json::Value) -> Option<FearGreedData> {
     let data_array = data.get("data")?.as_array()?;
     let first = data_array.first()?;
 
-    let value_class = first
-        .get("value_classification")
-        .and_then(|v| v.as_str())
-        .unwrap_or("N/A")
-        .to_string();
+    let value_class = first.get("value_classification")?.as_str()?;
+    if value_class.is_empty() {
+        return None;
+    }
 
     let value_num = first
-        .get("value")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
+        .get("value")?
+        .as_str()?
+        .parse::<i64>()
+        .ok()
+        .filter(|value| (0..=100).contains(value))?;
 
     Some(FearGreedData {
-        value_classification: value_class,
+        value_classification: value_class.to_string(),
         value_num,
     })
 }

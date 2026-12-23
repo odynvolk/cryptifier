@@ -1,12 +1,14 @@
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Clone)]
 struct CacheEntry<T> {
     value: T,
-    expires_at: u64,
+    // `None` is used only if a very large TTL overflows the instant range.
+    expires_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -25,34 +27,37 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
 
     pub fn get(&self, key: &str) -> Option<T> {
         let cache = self.cache.read().unwrap();
-        let now = Self::now();
+        let now = Instant::now();
 
-        // Check if entry exists and hasn't expired
         if let Some(entry) = cache.get(key) {
-            if entry.expires_at > now {
-                return Some(entry.value.clone());
+            match entry.expires_at {
+                Some(expires_at) if expires_at > now => return Some(entry.value.clone()),
+                // A failed `checked_add` means the TTL is beyond Tokio's range;
+                // keep it available rather than treating it as immediately expired.
+                None => return Some(entry.value.clone()),
+                _ => {}
             }
         }
 
-        // Entry doesn't exist or has expired
         None
     }
 
     pub fn set(&self, key: &str, value: T) {
-        let now = Self::now();
-        let expires_at = now + self.ttl_seconds;
-
+        let expires_at = Instant::now().checked_add(Duration::from_secs(self.ttl_seconds));
         let mut cache = self.cache.write().unwrap();
         cache.insert(key.to_string(), CacheEntry { value, expires_at });
     }
 
-    fn now() -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    pub fn clear(&self) {
+        self.cache.write().unwrap().clear();
     }
 }
 
-/// Short-term cache with 10-minute TTL.
+/// Short-term cache for Telegram's chat discovery (10-minute TTL).
 pub static SHORT_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(600));
+
+/// Same-cycle CoinGecko responses; cleared before each polling cycle.
+pub static PRICE_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(60));
 
 /// Long-term cache with 12-hour TTL.
 pub static LONG_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(43200));

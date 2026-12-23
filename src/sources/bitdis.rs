@@ -2,7 +2,7 @@
 use crate::cache::LONG_CACHE;
 use crate::cached_api::{get_or_fetch_cached, LogMessages};
 
-use crate::http::shared_client;
+use crate::http::{json_response, shared_client};
 #[derive(Debug, Clone)]
 pub struct BitdisData {
     pub total_nodes: i64,
@@ -27,19 +27,21 @@ pub async fn get_bitdis() -> String {
 pub async fn fetch_bitdis() -> Result<serde_json::Value, reqwest::Error> {
     let client = shared_client();
 
-    let resp = client
-        .get("https://bitdis.org/api/live-data")
-        .header("User-Agent", "Cryptifier/1.0")
-        .header("content-type", "application/json")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await?;
-
-    resp.json().await
+    json_response(
+        client
+            .get("https://bitdis.org/api/live-data")
+            .header("User-Agent", "Cryptifier/1.0")
+            .header("content-type", "application/json")
+            .timeout(std::time::Duration::from_secs(10)),
+    )
+    .await
 }
 
 pub fn parse_response(data: serde_json::Value) -> Option<BitdisData> {
     let total_nodes = data.get("stats")?.get("total")?.as_i64()?;
+    if total_nodes < 0 {
+        return None;
+    }
 
     Some(BitdisData { total_nodes })
 }

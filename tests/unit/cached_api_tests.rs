@@ -2,6 +2,7 @@
 
 use cryptifier::cache::Cache;
 use cryptifier::cached_api::{get_or_fetch_cached, LogMessages};
+use cryptifier::http::json_response;
 use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -116,11 +117,11 @@ async fn test_fetch_failure_returns_na() {
     static CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(600));
 
     let mut server = mockito::Server::new_async().await;
-    // A 500 with a non-JSON body makes `send()` succeed but `json()` fail.
+    // Valid JSON must not make an HTTP error look like a successful payload.
     let mock = server
         .mock("GET", "/broken")
         .with_status(500)
-        .with_body("not json")
+        .with_body(r#"{"stats":{"total":1234}}"#)
         .create_async()
         .await;
 
@@ -128,7 +129,7 @@ async fn test_fetch_failure_returns_na() {
     let fetch = move || {
         let client = reqwest::Client::new();
         let url = url.clone();
-        async move { client.get(&url).send().await?.json::<serde_json::Value>().await }
+        async move { json_response(client.get(&url)).await }
     };
 
     let result = get_or_fetch_cached(

@@ -23,6 +23,14 @@ async fn test_parse_response_with_empty_data() {
 }
 
 #[test]
+fn test_parse_response_rejects_missing_value() {
+    let data: serde_json::Value = serde_json::json!({
+        "data": [{"value_classification": "Extreme Fear"}]
+    });
+    assert!(parse_response(data).is_none());
+}
+
+#[test]
 fn test_format_result() {
     let data = FearGreedData {
         value_classification: "Extreme Fear".to_string(),
