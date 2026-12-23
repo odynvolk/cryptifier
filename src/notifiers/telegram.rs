@@ -6,6 +6,8 @@ use crate::logger;
 use chrono::{DateTime, Utc};
 use reqwest::{header::RETRY_AFTER, StatusCode};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
@@ -127,6 +129,7 @@ pub fn describe_request_failure(e: &reqwest::Error) -> String {
 const MAX_SEND_ATTEMPTS: usize = 3;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
 const GLOBAL_SEND_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / MAX_CONCURRENT_SENDS as u64);
 const CHAT_SEND_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -156,23 +159,23 @@ impl RateLimiter {
     }
 
     async fn wait(&self, chat_id: &str) {
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
-        let global_delay = state.global_next.saturating_duration_since(now);
-        let chat_delay = state
-            .chats
-            .get(chat_id)
-            .copied()
-            .unwrap_or(now)
-            .saturating_duration_since(now);
-        let delay = global_delay.max(chat_delay);
+        let delay = {
+            let mut state = self.state.lock().await;
+            let now = Instant::now();
+            let chat_next = state.chats.get(chat_id).copied().unwrap_or(now);
+            let slot = now.max(state.global_next).max(chat_next);
+            let delay = slot.saturating_duration_since(now);
+
+            // Reserve this slot before releasing the lock. Other tasks can then
+            // reserve later slots while this task sleeps without the lock.
+            state.global_next = slot + GLOBAL_SEND_INTERVAL;
+            state.chats.insert(chat_id.to_string(), slot + CHAT_SEND_INTERVAL);
+            delay
+        };
+
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-
-        let now = Instant::now();
-        state.global_next = now + GLOBAL_SEND_INTERVAL;
-        state.chats.insert(chat_id.to_string(), now + CHAT_SEND_INTERVAL);
     }
 }
 
@@ -243,17 +246,18 @@ impl SendError {
 
 fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
     let value = value.trim();
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-
-    let retry_at = DateTime::parse_from_rfc2822(value).ok()?.with_timezone(&Utc);
-    let delay = retry_at.signed_duration_since(now);
-    if delay.num_milliseconds() <= 0 {
-        Some(Duration::ZERO)
+    let delay = if let Ok(seconds) = value.parse::<u64>() {
+        Duration::from_secs(seconds)
     } else {
-        Some(Duration::from_millis(delay.num_milliseconds() as u64))
-    }
+        let retry_at = DateTime::parse_from_rfc2822(value).ok()?.with_timezone(&Utc);
+        let delay = retry_at.signed_duration_since(now);
+        if delay.num_milliseconds() <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(delay.num_milliseconds() as u64)
+        }
+    };
+    Some(delay.min(MAX_RETRY_AFTER))
 }
 
 fn response_retry_after(response: &reqwest::Response) -> Option<Duration> {
@@ -265,7 +269,12 @@ fn retry_after_duration(seconds: f64) -> Option<Duration> {
     if !seconds.is_finite() || seconds < 0.0 {
         return None;
     }
-    Duration::try_from_secs_f64(seconds).ok()
+    if seconds >= MAX_RETRY_AFTER.as_secs_f64() {
+        return Some(MAX_RETRY_AFTER);
+    }
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .map(|delay| delay.min(MAX_RETRY_AFTER))
 }
 
 fn telegram_retry_after(json: &serde_json::Value) -> Option<Duration> {
@@ -355,12 +364,14 @@ async fn send_text_with_retries(
     semaphore: &Semaphore,
 ) -> Result<(), SendError> {
     for attempt in 0..MAX_SEND_ATTEMPTS {
-        rate_limiter.wait(chat_id).await;
         let result = {
             let _permit = match semaphore.acquire().await {
                 Ok(permit) => permit,
                 Err(error) => return Err(SendError::Task(error.to_string())),
             };
+            // A queued sender must not consume a slot before it can send. The
+            // permit is released before retry backoff, but pacing still applies.
+            rate_limiter.wait(chat_id).await;
             send_text_once(client, url, chat_id, text).await
         };
         match result {
@@ -392,35 +403,110 @@ pub fn select_recipients(chat_ids: Vec<String>) -> (Vec<String>, usize) {
     (chat_ids, 0)
 }
 
-/// Sends a notification to all configured Telegram chat IDs.
-pub async fn notify(ticker: &str, text: &str) -> bool {
-    let (chat_ids, _) = select_recipients(get_chat_ids().await);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DeliveryKey {
+    ticker: String,
+    text: String,
+}
+
+#[derive(Default)]
+struct RecipientProgress {
+    pending: HashSet<String>,
+    delivered: HashSet<String>,
+}
+
+#[derive(Default)]
+struct DeliveryTracker {
+    batches: Mutex<HashMap<DeliveryKey, RecipientProgress>>,
+}
+
+static DELIVERY_TRACKER: once_cell::sync::Lazy<DeliveryTracker> = once_cell::sync::Lazy::new(DeliveryTracker::default);
+
+impl DeliveryTracker {
+    async fn recipients(&self, key: &DeliveryKey, chat_ids: Vec<String>) -> Vec<String> {
+        let mut batches = self.batches.lock().await;
+        let progress = batches.entry(key.clone()).or_default();
+        chat_ids
+            .into_iter()
+            .filter(|chat_id| !progress.delivered.contains(chat_id))
+            .collect()
+    }
+
+    async fn record(&self, key: &DeliveryKey, succeeded: Vec<String>, failed: Vec<String>) -> bool {
+        let mut batches = self.batches.lock().await;
+        let progress = batches.entry(key.clone()).or_default();
+        for chat_id in succeeded {
+            progress.pending.remove(&chat_id);
+            progress.delivered.insert(chat_id);
+        }
+        for chat_id in failed {
+            progress.pending.insert(chat_id.clone());
+            progress.delivered.remove(&chat_id);
+        }
+
+        let complete = progress.pending.is_empty();
+        if complete {
+            batches.remove(key);
+        }
+        complete
+    }
+}
+
+async fn notify_with<F, Fut>(
+    tracker: &DeliveryTracker,
+    ticker: &str,
+    text: &str,
+    chat_ids: Vec<String>,
+    send: Arc<F>,
+) -> bool
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), SendError>> + Send + 'static,
+{
     if chat_ids.is_empty() {
         logger::error("No Telegram chat IDs available; notification was not sent!");
         return false;
     }
 
-    let mut set = tokio::task::JoinSet::new();
-    let mut recipients = HashMap::new();
-    for chat_id in chat_ids {
-        let text = text.to_string();
-        let task_chat_id = chat_id.clone();
-        let task = set.spawn(async move {
-            let result = send_text(&task_chat_id, &text).await;
-            (task_chat_id, result)
-        });
-        recipients.insert(task.id(), chat_id);
+    let key = DeliveryKey {
+        ticker: ticker.to_string(),
+        text: text.to_string(),
+    };
+    let chat_ids = tracker.recipients(&key, chat_ids).await;
+    if chat_ids.is_empty() {
+        logger::error("No Telegram recipients remain to be notified; notification was not sent!");
+        return false;
     }
 
-    let mut success_count = 0;
+    let mut set = tokio::task::JoinSet::new();
+    let mut recipient_ids = HashMap::new();
+    for chat_id in chat_ids {
+        let task_chat_id = chat_id.clone();
+        let send = send.clone();
+        let task = set.spawn(async move {
+            let result = send(task_chat_id.clone()).await;
+            (task_chat_id, result)
+        });
+        recipient_ids.insert(task.id(), chat_id);
+    }
+
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
     let mut failures: Vec<String> = Vec::new();
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((_, Ok(()))) => success_count += 1,
-            Ok((chat_id, Err(error))) => failures.push(format!("{chat_id}: {}", error.description())),
+            Ok((chat_id, Ok(()))) => succeeded.push(chat_id),
+            Ok((chat_id, Err(error))) => {
+                failed.push(chat_id.clone());
+                failures.push(format!("{chat_id}: {}", error.description()));
+            }
             Err(error) => {
-                let chat_id = recipients.get(&error.id()).map(String::as_str).unwrap_or("unknown");
-                failures.push(format!("{chat_id}: task failed: {error}"));
+                if let Some(chat_id) = recipient_ids.get(&error.id()) {
+                    failed.push(chat_id.clone());
+                    failures.push(format!("{chat_id}: task failed: {error}"));
+                } else {
+                    failures.push(format!("unknown recipient: task failed: {error}"));
+                }
             }
         }
     }
@@ -429,7 +515,9 @@ pub async fn notify(ticker: &str, text: &str) -> bool {
         logger::error(format!("Telegram send failed: {failure}").as_str());
     }
 
-    if failures.is_empty() {
+    let success_count = succeeded.len();
+    let complete = tracker.record(&key, succeeded, failed).await;
+    if failures.is_empty() && complete {
         logger::info(format!("Notified {} users about {}", success_count, ticker).as_str());
         true
     } else {
@@ -444,6 +532,18 @@ pub async fn notify(ticker: &str, text: &str) -> bool {
         );
         false
     }
+}
+
+/// Sends a notification to all configured Telegram chat IDs.
+pub async fn notify(ticker: &str, text: &str) -> bool {
+    let (chat_ids, _) = select_recipients(get_chat_ids().await);
+    let text = text.to_string();
+    let text_for_send = text.clone();
+    let send = Arc::new(move |chat_id: String| {
+        let text = text_for_send.clone();
+        async move { send_text(&chat_id, &text).await }
+    });
+    notify_with(&DELIVERY_TRACKER, ticker, &text, chat_ids, send).await
 }
 
 #[cfg(test)]
@@ -482,7 +582,7 @@ mod tests {
         }
 
         assert_eq!(telegram_retry_after(&serde_json::json!({})), None);
-        for seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+        for seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
             assert_eq!(retry_after_duration(seconds), None);
         }
     }
@@ -581,6 +681,127 @@ mod tests {
         limiter.wait("first").await;
         limiter.wait("second").await;
         assert!(start.elapsed() >= GLOBAL_SEND_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limiter_releases_state_lock_while_waiting() {
+        let limiter = std::sync::Arc::new(RateLimiter::new());
+        limiter.state.lock().await.global_next = Instant::now() + Duration::from_secs(60);
+        let task_limiter = limiter.clone();
+        let waiter = tokio::spawn(async move { task_limiter.wait("chat").await });
+
+        tokio::task::yield_now().await;
+        assert!(
+            limiter.state.try_lock().is_ok(),
+            "rate limiter held its state lock across sleep"
+        );
+
+        waiter.abort();
+        let _ = waiter.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_send_does_not_reserve_a_slot_before_acquiring_its_permit() {
+        let limiter = std::sync::Arc::new(RateLimiter::new());
+        let semaphore = std::sync::Arc::new(Semaphore::new(0));
+        let task_limiter = limiter.clone();
+        let task_semaphore = semaphore.clone();
+        let sender = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            send_text_with_retries(
+                &client,
+                "http://127.0.0.1:1/send",
+                "chat",
+                "hello",
+                &task_limiter,
+                &task_semaphore,
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        sender.abort();
+        let _ = sender.await;
+        assert!(
+            limiter.state.lock().await.chats.is_empty(),
+            "a task queued on the semaphore reserved a rate-limit slot"
+        );
+    }
+
+    #[test]
+    fn very_large_retry_after_delays_are_capped() {
+        let now = Utc::now();
+        assert_eq!(parse_retry_after("3600", now), Some(Duration::from_secs(5)));
+
+        let response = serde_json::json!({"parameters": {"retry_after": 3600.0}});
+        assert_eq!(telegram_retry_after(&response), Some(Duration::from_secs(5)));
+        assert_eq!(retry_after_duration(f64::MAX), Some(Duration::from_secs(5)));
+    }
+
+    #[tokio::test]
+    async fn partial_delivery_retries_only_failed_recipients() {
+        let tracker = DeliveryTracker::default();
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<String, usize>::new()));
+        let sender = {
+            let attempts = attempts.clone();
+            std::sync::Arc::new(move |chat_id: String| {
+                let attempts = attempts.clone();
+                async move {
+                    let attempt = {
+                        let mut attempts = attempts.lock().unwrap();
+                        let attempt = attempts.get(&chat_id).copied().unwrap_or(0);
+                        attempts.insert(chat_id.clone(), attempt + 1);
+                        attempt
+                    };
+                    if chat_id == "failed" && attempt == 0 {
+                        Err(SendError::Task("injected failure".to_string()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+        };
+        let recipients = || vec!["successful".to_string(), "failed".to_string()];
+
+        assert!(!notify_with(&tracker, "bitcoin", "first alert", recipients(), sender.clone()).await);
+        assert!(notify_with(&tracker, "bitcoin", "first alert", recipients(), sender).await);
+
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.get("successful"), Some(&1));
+        assert_eq!(attempts.get("failed"), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn different_alert_text_does_not_inherit_recipient_progress() {
+        let tracker = DeliveryTracker::default();
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<String, usize>::new()));
+        let sender = {
+            let attempts = attempts.clone();
+            std::sync::Arc::new(move |chat_id: String| {
+                let attempts = attempts.clone();
+                async move {
+                    let attempt = {
+                        let mut attempts = attempts.lock().unwrap();
+                        let attempt = attempts.get(&chat_id).copied().unwrap_or(0);
+                        attempts.insert(chat_id.clone(), attempt + 1);
+                        attempt
+                    };
+                    if chat_id == "failed" && attempt == 0 {
+                        Err(SendError::Task("injected failure".to_string()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+        };
+        let recipients = || vec!["successful".to_string(), "failed".to_string()];
+
+        assert!(!notify_with(&tracker, "bitcoin", "first alert", recipients(), sender.clone()).await);
+        assert!(notify_with(&tracker, "bitcoin", "second alert", recipients(), sender).await);
+
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.get("successful"), Some(&2));
+        assert_eq!(attempts.get("failed"), Some(&2));
     }
 
     #[test]

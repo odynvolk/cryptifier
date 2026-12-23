@@ -1,4 +1,3 @@
-use crate::config::get_notifier_sleep;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -53,18 +52,5 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
 /// Short-term cache for Telegram's chat discovery (10-minute TTL).
 pub static SHORT_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(600));
 
-/// CoinGecko prices are refreshed on the same cadence as the notifier polls.
-pub static PRICE_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(get_notifier_sleep() as u64));
-
 /// Long-term cache with 12-hour TTL.
 pub static LONG_CACHE: Lazy<Cache<String>> = Lazy::new(|| Cache::new(43200));
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn price_cache_uses_the_configured_poll_cadence() {
-        assert_eq!(PRICE_CACHE.ttl_seconds, get_notifier_sleep() as u64);
-    }
-}

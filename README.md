@@ -17,6 +17,8 @@ measured change, not the threshold.
   the Fear & Greed index, and the CBBI (ColinTalksCrypto) index.
 - All currencies are checked **concurrently** (`tokio::task::JoinSet`), and every
   HTTP call shares **one `reqwest::Client`** connection pool (`src/http.rs`).
+- CoinGecko prices are fetched fresh each cycle; there is no stale cross-cycle
+  price cache. Telegram retries only recipients whose previous delivery failed.
 
 ## Architecture
 
@@ -26,7 +28,7 @@ measured change, not the threshold.
 | `src/get_price_change.rs` | Tracks delivered baselines and unconfirmed observations; returns `(PriceChange, actual %)` |
 | `src/config.rs` | Reads env config, defaults to bitcoin/ethereum at 2.0% |
 | `src/cache.rs` | Generic `Cache<T>` with TTL |
-| `src/cached_api.rs` | Wraps sources with short (10 min) / long (12 h) caches; CoinGecko uses the polling-cadence cache |
+| `src/cached_api.rs` | Wraps sources with short (10 min) / long (12 h) caches; CoinGecko is fetched fresh each cycle |
 | `src/http.rs` | Single shared `reqwest::Client` for all API calls |
 | `src/shutdown.rs` | `Shutdown` flag + `sleep_or_shutdown` — stops the loop between cycles |
 | `src/sources/` | CoinGecko, bitdis.org, alternative.me (F&G), colintalkscrypto (CBBI) |
@@ -99,8 +101,8 @@ Telegram send is cancelled half-way — and the process then exits `0`.
 Draining takes real time. A cycle can burn ~25 s of HTTP timeouts:
 CoinGecko 5 s, the bitcoin sources' `join!` 10 s, Telegram's `getUpdates` 5 s (only
 on a cache older than 10 min), then message attempts. Sends are rate-limited and
-retried, so a large recipient list or a long `Retry-After` can extend the drain
-beyond that estimate. `docker-compose.yml` sets `stop_grace_period: 45s`; without
+retried, so a large recipient list can extend the drain beyond that estimate.
+Server `Retry-After` delays are capped at 5 seconds. `docker-compose.yml` sets `stop_grace_period: 45s`; without
 it Docker kills the container at its 10 s default and the exit code is `137`.
 Compose only — a container started with a plain `docker run` needs
 `docker stop -t 45 <name>` instead. Large recipient lists may require a longer
